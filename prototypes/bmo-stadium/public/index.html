@@ -1,0 +1,458 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>BMO Field — Seat Viewer</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#080d18;overflow:hidden;font-family:-apple-system,system-ui,sans-serif;color:#fff}
+#loader{position:fixed;inset:0;z-index:9999;background:#080d18;display:flex;align-items:center;justify-content:center;flex-direction:column;transition:opacity .5s}
+#loader.done{opacity:0;pointer-events:none}
+.spinner{width:32px;height:32px;border:3px solid #1a2840;border-top-color:#3b82f6;border-radius:50%;animation:spin .8s linear infinite;margin-bottom:10px}
+@keyframes spin{to{transform:rotate(360deg)}}
+#loader p{color:#4a6a90;font-size:.8rem}
+#error{position:fixed;inset:0;z-index:9990;background:#080d18;display:none;align-items:center;justify-content:center;flex-direction:column;padding:40px}
+#error.visible{display:flex}
+#error h2{color:#ef4444;margin-bottom:8px}
+#error p{color:#94a3b8;text-align:center;max-width:400px}
+#scene{position:fixed;inset:0}
+#ui{position:fixed;inset:0;pointer-events:none;z-index:10}
+.panel{pointer-events:auto}
+#badge{position:fixed;top:12px;left:12px;background:rgba(8,13,24,.9);backdrop-filter:blur(8px);border:1px solid rgba(59,130,246,.2);border-radius:8px;padding:10px 14px}
+#badge h1{font-size:.9rem;color:#60a5fa;font-weight:700}
+#badge span{font-size:.65rem;color:#4a6a90}
+#badge .mode{display:inline-block;font-size:.58rem;color:#3b82f6;background:rgba(59,130,246,.1);padding:1px 6px;border-radius:3px;margin-top:4px}
+#ctrl{position:fixed;top:12px;right:12px;background:rgba(8,13,24,.9);backdrop-filter:blur(8px);border:1px solid rgba(59,130,246,.2);border-radius:8px;padding:10px;width:140px}
+#ctrl label{font-size:.58rem;color:#4a6a90;text-transform:uppercase;display:block;margin-bottom:3px}
+#ctrl select{width:100%;padding:6px;border-radius:5px;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.08);color:#fff;font-size:.75rem;margin-bottom:6px}
+#preview{position:fixed;bottom:12px;left:12px;width:260px;background:rgba(8,13,24,.9);backdrop-filter:blur(8px);border:1px solid rgba(59,130,246,.18);border-radius:10px;overflow:hidden}
+#preview .head{padding:8px 12px;font-size:.6rem;color:#4a6a90;text-transform:uppercase;border-bottom:1px solid rgba(255,255,255,.03)}
+#preview .body{min-height:110px;display:flex;align-items:center;justify-content:center;padding:10px}
+#preview .body canvas{width:100%;height:120px;border-radius:5px}
+#preview .empty{color:#3a5060;font-size:.75rem;text-align:center}
+#act{position:fixed;bottom:12px;right:12px;display:flex;gap:6px}
+#act button{background:rgba(8,13,24,.9);backdrop-filter:blur(8px);border:1px solid rgba(59,130,246,.25);border-radius:8px;color:#fff;padding:8px 14px;font-size:.75rem;cursor:pointer}
+#act button:hover{background:#1e40af}
+#act button.primary{background:#2563eb}
+#act button:disabled{opacity:.3;cursor:not-allowed;background:transparent!important}
+#tip{position:fixed;bottom:64px;left:50%;transform:translateX(-50%);background:rgba(8,13,24,.8);border:1px solid rgba(255,255,255,.05);border-radius:16px;padding:5px 14px;font-size:.7rem;color:#4a6a90;pointer-events:none;transition:opacity .4s}
+#tip.fade{opacity:0}
+</style>
+</head>
+<body>
+<div id="loader"><div class="spinner"></div><p>Loading BMO Field...</p></div>
+<div id="error"><h2>WebGL Error</h2><p>Check console for details</p></div>
+<div id="scene"></div>
+<div id="ui">
+  <div id="badge" class="panel"><h1>BMO Field</h1><span>Toronto · FIFA World Cup 2026</span><div class="mode" id="mode">Overview</div></div>
+  <div id="ctrl" class="panel">
+    <label>Section</label><select id="secSel" onchange="filterSec()"><option value="all">All</option><option value="West">West</option><option value="East">East</option><option value="South">South</option><option value="North">North</option></select>
+    <label>Row</label><select id="rowSel" onchange="focusRow()"><option>Select</option></select>
+  </div>
+  <div id="preview" class="panel"><div class="head">Seat Preview</div><div class="body" id="pbody"><div class="empty">Click a seat</div></div></div>
+  <div id="act" class="panel"><button id="vbtn" onclick="toggleView()" disabled>View From Seat</button><button onclick="randSeat()">🎲 Random</button><button onclick="resetCam()">↺ Reset</button></div>
+  <div id="tip">Drag to orbit · Scroll zoom · Click seat</div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+<script>
+(function(){
+
+// ─── GUARD ───
+try{
+  var ctest=document.createElement('canvas');
+  var gl=ctest.getContext('webgl')||ctest.getContext('experimental-webgl');
+  if(!gl||!window.THREE||!THREE.OrbitControls)throw new Error('WebGL/Three missing');
+} catch(e){
+  document.getElementById('loader').style.display='none';
+  document.getElementById('error').classList.add('visible');
+  return;
+}
+
+var PI=Math.PI, TAU=PI*2;
+var W=innerWidth, H=innerHeight;
+
+// ─── SCENE ───
+var scene=new THREE.Scene();
+scene.background=new THREE.Color(0x080d18);
+
+var camera=new THREE.PerspectiveCamera(50,W/H,0.1,400);
+camera.position.set(80,35,80);
+
+var renderer=new THREE.WebGLRenderer({antialias:true,powerPreference:'high-performance'});
+renderer.setSize(W,H);
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+renderer.shadowMap.enabled=true;
+renderer.shadowMap.type=THREE.PCFSoftShadowMap;
+renderer.toneMapping=THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure=1.1;
+document.getElementById('scene').appendChild(renderer.domElement);
+
+var controls=new THREE.OrbitControls(camera,renderer.domElement);
+controls.target.set(0,3,0);
+controls.maxPolarAngle=PI/2.02;
+controls.minPolarAngle=0.15;
+controls.minDistance=15;
+controls.maxDistance=200;
+controls.enableDamping=true;
+controls.dampingFactor=0.05;
+controls.update();
+
+// ─── LIGHTS ───
+scene.add(new THREE.AmbientLight(0x90b0d8,0.6));
+scene.add(new THREE.HemisphereLight(0xaaccff,0x204020,0.3));
+
+var sun=new THREE.DirectionalLight(0xfff5e0,1.2);
+sun.position.set(40,60,30);
+sun.castShadow=true;
+sun.shadow.mapSize.set(2048,2048);
+sun.shadow.camera.left=-80; sun.shadow.camera.right=80;
+sun.shadow.camera.top=80; sun.shadow.camera.bottom=-80;
+sun.shadow.camera.near=5; sun.shadow.camera.far=200;
+sun.shadow.bias=-0.0003;
+scene.add(sun);
+
+scene.add(new THREE.DirectionalLight(0x88aacc,0.25).position.set(-30,20,-30));
+
+// ─── MATERIALS ───
+function Mat(c,r,m){
+  return new THREE.MeshStandardMaterial({color:c,roughness:r!=null?r:0.75,metalness:m||0});
+}
+
+var whiteMat=new THREE.MeshBasicMaterial({color:0xffffff,opacity:0.85,transparent:true});
+
+// ─── CONSTANTS ───
+var PW=105, PL=68;
+var RISE=0.3, RUN=0.8, START_GAP=3.5;
+var SEAT_W=0.52, SEAT_H=0.15, SEAT_D=0.48, BACK_H=0.32;
+var EYE_H=1.0;
+var SEATS=[];
+var selected=null;
+var inView=false;
+var trans=null;
+
+// ════════════════════════════════════════════════════════
+//  PITCH (center only, no giant surrounding ground)
+// ════════════════════════════════════════════════════════
+// Dark surrounding ring (apron)
+var apronMat=Mat(0x1a2230,0.9);
+var apronGeo=new THREE.PlaneGeometry(PW+10,PL+10);
+var apron=new THREE.Mesh(apronGeo,apronMat);
+apron.rotation.x=-PI/2; apron.position.y=-0.03; apron.receiveShadow=true;
+scene.add(apron);
+
+// Green pitch
+var pitchMat=Mat(0x48a050,0.92);
+var pitch=new THREE.Mesh(new THREE.PlaneGeometry(PW,PL),pitchMat);
+pitch.rotation.x=-PI/2; pitch.position.y=0.01; pitch.receiveShadow=true;
+scene.add(pitch);
+
+// Stripes
+for(var i=0;i<10;i++){
+  var sGeo=new THREE.PlaneGeometry(PW/10+0.5,PL);
+  var sMat=Mat(i%2?0x408a48:0x4aa854,0.92);
+  var stripe=new THREE.Mesh(sGeo,sMat);
+  stripe.rotation.x=-PI/2;
+  stripe.position.set(-PW/2+(i+0.5)*PW/10,0.015,0);
+  stripe.receiveShadow=true;
+  scene.add(stripe);
+}
+
+// White lines
+function mkLine(ww,hh,x,z){
+  var m=new THREE.Mesh(new THREE.PlaneGeometry(ww,hh),whiteMat);
+  m.rotation.x=-PI/2; m.position.set(x,0.05,z);
+  scene.add(m);
+}
+mkLine(PW,0.4,0,PL/2); mkLine(PW,0.4,0,-PL/2);
+mkLine(0.4,PL,PW/2,0); mkLine(0.4,PL,-PW/2,0);
+mkLine(0.35,PL,0,0);
+var cir=new THREE.Mesh(new THREE.RingGeometry(8.9,9.15,48),whiteMat);
+cir.rotation.x=-PI/2; cir.position.y=0.05; scene.add(cir);
+
+// Goals
+[-1,1].forEach(function(s){
+  var pg=new THREE.CylinderGeometry(0.1,0.1,2.44,10);
+  var pMat=Mat(0xffffff,0.3,0.1);
+  [-3.66,3.66].forEach(function(px){
+    var p=new THREE.Mesh(pg,pMat); p.position.set(px,1.22,s*PL/2); p.castShadow=true; scene.add(p);
+  });
+  var bar=new THREE.Mesh(new THREE.CylinderGeometry(0.1,0.1,7.32,10),pMat);
+  bar.rotation.z=PI/2; bar.position.set(0,2.44,s*PL/2); scene.add(bar);
+});
+
+// ─── SEAT CREATOR ───
+var sGeo=new THREE.BoxGeometry(SEAT_W,SEAT_H,SEAT_D);
+var bGeo=new THREE.BoxGeometry(SEAT_W,BACK_H,0.1);
+function makeSeat(col){
+  var g=new THREE.Group();
+  var c=new THREE.Color(col);
+  var sm=Mat(c,0.55,0.02);
+  var pan=new THREE.Mesh(sGeo,sm); pan.position.y=SEAT_H/2; pan.castShadow=true; g.add(pan);
+  var bk=new THREE.Mesh(bGeo,sm); bk.position.set(0,SEAT_H+BACK_H/2,-SEAT_D/2+0.05); bk.rotation.x=-0.1; bk.castShadow=true; g.add(bk);
+  // Hit box — larger, always pickable
+  var hGeo=new THREE.BoxGeometry(SEAT_W+0.2,SEAT_H+BACK_H+0.1,SEAT_D+0.2);
+  var hMat=new THREE.MeshBasicMaterial({color:0xff0000,wireframe:true,visible:false});
+  var ht=new THREE.Mesh(hGeo,hMat);
+  ht.position.set(0,BACK_H/2+SEAT_H/2,0);
+  g.add(ht);
+  return {group:g,hit:ht,mat:sm};
+}
+
+// ─── STAND BUILDER ───
+// Each stand is a block of rows.  
+// The backing wall is BENEATH the seats (not in front).
+function buildBlock(name,colStr,ox,oz,facingDeg,rows,cols,upperOffset){
+  var face=facingDeg*PI/180;
+  var rightX=Math.cos(face-PI/2);
+  var rightZ=Math.sin(face-PI/2);
+  var outX=Math.cos(face+PI);
+  var outZ=Math.sin(face+PI);
+  var blockW=cols*0.78;
+  // Start distance from pitch edge
+  var startDist=START_GAP+(upperOffset||0);
+
+  // Thin backing wall (concrete, ~10cm thick) — behind all rows
+  var totalDepth=rows*RUN+1;
+  var wallH=rows*RISE+0.8;
+  var wallZ=startDist+totalDepth/2;
+  var wall=new THREE.Mesh(
+    new THREE.BoxGeometry(blockW+2,wallH,0.25),
+    Mat(0x2e3642,0.85)
+  );
+  wall.position.set(
+    ox+outX*wallZ,
+    wallH/2-0.2,
+    oz+outZ*wallZ
+  );
+  wall.rotation.y=face;
+  wall.castShadow=true; wall.receiveShadow=true;
+  scene.add(wall);
+
+  // Row by row
+  for(var r=0;r<rows;r++){
+    var y=(r+1)*RISE;
+    var dist=startDist+r*RUN;
+    var rCx=ox+outX*dist;
+    var rCz=oz+outZ*dist;
+
+    // Thin concrete step for this row
+    var tread=new THREE.Mesh(
+      new THREE.BoxGeometry(blockW+1.5,0.06,RUN+0.1),
+      Mat(0x3a4048,0.9)
+    );
+    tread.position.set(rCx,y-0.03,rCz);
+    tread.rotation.y=face;
+    tread.receiveShadow=true;
+    scene.add(tread);
+
+    for(var s=0;s<cols;s++){
+      var off=(s-cols/2+0.5)*0.78;
+      var sx=rCx+rightX*off;
+      var sz=rCz+rightZ*off;
+      var seatObj=makeSeat(colStr);
+      seatObj.group.position.set(sx,y,sz);
+      seatObj.group.rotation.y=face;
+      scene.add(seatObj.group);
+
+      var sd={
+        id:name+'-'+(r+1)+'-'+(s+1),
+        section:name,row:r+1,col:s+1,
+        x:sx,y:y,z:sz,
+        facing:face,color:colStr,
+        chair:seatObj
+      };
+      seatObj.hit.userData=sd;
+      SEATS.push(sd);
+    }
+  }
+}
+
+// ════════════════════════════════════════════════════════
+//  BMO FIELD — Connected rectangular bowl
+// ════════════════════════════════════════════════════════
+
+// WEST (left — facing +X)
+buildBlock('West Lower','#3b82f6', -45, 0,   0, 18, 40, 0);
+buildBlock('West Upper','#ef4444', -45, 0,   0, 12, 36, 16); // upper starts 16m behind
+
+// EAST (right — facing -X)  
+buildBlock('East Lower','#3b82f6',  45, 0, 180, 18, 40, 0);
+buildBlock('East Upper','#ef4444',  45, 0, 180, 12, 36, 16);
+
+// SOUTH (bottom — facing -Z)
+buildBlock('South Lower','#3b82f6', 0,  32,  90, 14, 24, 0);
+buildBlock('South Upper','#ef4444', 0,  32,  90, 10, 20, 13);
+
+// NORTH (top — facing +Z) — expansion, green upper
+buildBlock('North Lower','#3b82f6', 0, -32, 270, 12, 20, 0);
+buildBlock('North Upper','#22c55e', 0, -32, 270, 14, 28, 11);
+
+// Corner fills (small triangles to connect)
+// SW
+buildBlock('SW','#3b82f6',-30,24,  45, 6, 8, 0);
+// SE
+buildBlock('SE','#3b82f6', 30,24, 135, 6, 8, 0);
+// NW
+buildBlock('NW','#22c55e',-28,-24, 315, 6, 8, 0);
+// NE
+buildBlock('NE','#22c55e', 28,-24, 225, 6, 8, 0);
+
+// ─── MINIMAL OUTER STRUCTURE ───
+// Just thin fascia lines at top of walls
+var fasciaMat=Mat(0x252d38,0.8);
+// West fascia
+var wFascia=new THREE.Mesh(new THREE.BoxGeometry(0.3,0.4,90),fasciaMat);
+wFascia.position.set(-62,6.5,0); scene.add(wFascia);
+// East fascia
+var eFascia=new THREE.Mesh(new THREE.BoxGeometry(0.3,0.4,90),fasciaMat);
+eFascia.position.set(62,6.5,0); scene.add(eFascia);
+// South fascia
+var sFascia=new THREE.Mesh(new THREE.BoxGeometry(125,0.4,0.3),fasciaMat);
+sFascia.position.set(0,5,45); scene.add(sFascia);
+// North fascia
+var nFascia=new THREE.Mesh(new THREE.BoxGeometry(125,0.4,0.3),fasciaMat);
+nFascia.position.set(0,5,-45); scene.add(nFascia);
+
+// Light towers (4 corners, smaller)
+[[-58,42],[58,42],[-58,-42],[58,-42]].forEach(function(p){
+  var col=new THREE.Mesh(new THREE.CylinderGeometry(0.35,0.45,14,8),Mat(0x555555,0.5,0.2));
+  col.position.set(p[0],12,p[1]); scene.add(col);
+  var box=new THREE.Mesh(new THREE.BoxGeometry(2,0.8,1.5),new THREE.MeshBasicMaterial({color:0xfff0cc}));
+  box.position.set(p[0],19.5,p[1]); scene.add(box);
+  // Point light
+  var pl=new THREE.PointLight(0xfff5cc,0.3,60);
+  pl.position.set(p[0],20,p[1]);
+  scene.add(pl);
+});
+
+// ─── INTERACTION ───
+var raycaster=new THREE.Raycaster();
+var mouse=new THREE.Vector2();
+renderer.domElement.style.cursor='grab';
+
+renderer.domElement.addEventListener('mousemove',function(e){
+  mouse.x=(e.clientX/W)*2-1;
+  mouse.y=-(e.clientY/H)*2+1;
+  raycaster.setFromCamera(mouse,camera);
+  var hits=raycaster.intersectObjects(SEATS.map(function(s){return s.chair.hit;}));
+  renderer.domElement.style.cursor=hits.length?'pointer':'grab';
+});
+
+renderer.domElement.addEventListener('click',function(e){
+  if(inView)return;
+  mouse.x=(e.clientX/W)*2-1; mouse.y=-(e.clientY/H)*2+1;
+  raycaster.setFromCamera(mouse,camera);
+  var hits=raycaster.intersectObjects(SEATS.map(function(s){return s.chair.hit;}));
+  if(hits.length){
+    var seatData=hits[0].object.userData;
+    if(seatData&&seatData.section)sel(seatData);
+  }
+});
+
+function sel(s){
+  if(selected){selected.chair.mat.emissive.setHex(0);selected.chair.mat.emissiveIntensity=0;}
+  selected=s;
+  var base=s.chair.mat.color.clone().multiplyScalar(0.6);
+  s.chair.mat.emissive=base;
+  s.chair.mat.emissiveIntensity=0.5;
+  document.getElementById('vbtn').disabled=false;
+  document.getElementById('vbtn').textContent='View From Seat';
+  showPreview(s);
+}
+
+function showPreview(s){
+  var body=document.getElementById('pbody');
+  body.innerHTML='<canvas id="pcv"></canvas>';
+  var cv=document.getElementById('pcv');
+  cv.width=body.clientWidth||250; cv.height=120;
+  var ctx=cv.getContext('2d'),w=cv.width,h=cv.height;
+  var g=ctx.createLinearGradient(0,0,0,h);
+  g.addColorStop(0,'#0a1a30');g.addColorStop(0.5,'#1a2d48');g.addColorStop(1,'#2a3d58');
+  ctx.fillStyle=g;ctx.fillRect(0,0,w,h);
+  // Crowd
+  ctx.fillStyle='rgba(255,255,255,0.03)';
+  for(var i=0;i<40;i++){ctx.beginPath();ctx.arc(Math.random()*w,Math.random()*h*0.12,1+Math.random(),0,TAU);ctx.fill();}
+  // Field
+  var fx=w*0.18,fy=h*0.38,fw=w*0.64,fh=h*0.28;
+  ctx.fillStyle='#409040';ctx.beginPath();ctx.moveTo(fx+fw*0.15,fy+fh);ctx.quadraticCurveTo(fx+fw*0.42,fy-fh*0.14,fx+fw*0.5,fy-fh*0.2);ctx.quadraticCurveTo(fx+fw*0.58,fy-fh*0.14,fx+fw*0.85,fy+fh);ctx.fill();
+  ctx.strokeStyle='rgba(255,255,255,0.5)';ctx.lineWidth=0.7;
+  ctx.beginPath();ctx.moveTo(fx+fw*0.15,fy+fh);ctx.quadraticCurveTo(fx+fw*0.5,fy-fh*0.2,fx+fw*0.85,fy+fh);ctx.stroke();
+  ctx.beginPath();ctx.moveTo(fx+fw*0.5,fy-fh*0.2);ctx.lineTo(fx+fw*0.5,fy+fh);ctx.stroke();
+  ctx.beginPath();ctx.arc(fx+fw*0.5,fy+fh*0.1,fw*0.09,0,PI);ctx.stroke();
+  // Text
+  ctx.fillStyle=s.color||'#60a5fa';ctx.font='bold 13px system-ui,sans-serif';
+  ctx.fillText(s.section,12,24);
+  ctx.fillStyle='#8aa4c8';ctx.font='11px system-ui,sans-serif';
+  ctx.fillText('Row '+s.row+' \u00b7 Seat '+s.col,12,42);
+  ctx.fillStyle='#5a7fa8';ctx.font='10px system-ui,sans-serif';
+  ctx.fillText('Pitch center view',12,60);
+}
+
+// ─── CAMERA MODES ───
+window.toggleView=function(){if(!selected)return;if(inView)exitV();else enterV();};
+function enterV(){
+  inView=true;controls.enabled=false;
+  var s=selected;
+  var bx=Math.cos(s.facing+PI)*0.3;
+  var bz=Math.sin(s.facing+PI)*0.3;
+  trans={
+    fp:camera.position.clone(),ft:controls.target.clone(),
+    tp:new THREE.Vector3(s.x+bx,s.y+EYE_H,s.z+bz),
+    tt:new THREE.Vector3(0,0.5,0),
+    p:0
+  };
+  document.getElementById('vbtn').textContent='Back to Overview';
+  document.getElementById('mode').textContent='Seat View';
+}
+function exitV(){
+  inView=false;
+  trans={
+    fp:camera.position.clone(),ft:controls.target.clone(),
+    tp:new THREE.Vector3(80,35,80),
+    tt:new THREE.Vector3(0,3,0),
+    p:0
+  };
+  document.getElementById('vbtn').textContent='View From Seat';
+  document.getElementById('mode').textContent='Overview';
+  setTimeout(function(){controls.enabled=true;},400);
+}
+function ease(t){return t<0.5?4*t*t*t:1-Math.pow(-2*t+2,3)/2;}
+function tickT(){
+  if(!trans)return;trans.p+=0.028;
+  if(trans.p>=1){trans.p=1;camera.position.copy(trans.tp);controls.target.copy(trans.tt);trans=null;return;}
+  var t=ease(trans.p);camera.position.lerpVectors(trans.fp,trans.tp,t);controls.target.lerpVectors(trans.ft,trans.tt,t);
+}
+window.resetCam=function(){if(inView)exitV();camera.position.set(80,35,80);controls.target.set(0,3,0);controls.update();};
+window.randSeat=function(){sel(SEATS[Math.floor(Math.random()*SEATS.length)]);setTimeout(enterV,200);};
+
+window.filterSec=function(){
+  var v=document.getElementById('secSel').value;
+  var rs=document.getElementById('rowSel');rs.innerHTML='<option>Select</option>';
+  SEATS.forEach(function(s){var vis=v==='all'||s.section.startsWith(v);s.chair.group.visible=vis;});
+  if(v!=='all'){var rows=new Set();SEATS.forEach(function(s){if(s.chair.group.visible)rows.add(s.row);});Array.from(rows).sort(function(a,b){return a-b;}).forEach(function(r){var o=document.createElement('option');o.value=r;o.textContent='Row '+r;rs.appendChild(o);});}
+};
+window.focusRow=function(){
+  var s=document.getElementById('secSel').value,r=parseInt(document.getElementById('rowSel').value);
+  if(!s||!r)return;
+  var m=SEATS.find(function(x){return x.section.startsWith(s)&&x.row===r;});
+  if(m){sel(m);camera.position.set(m.x+10,m.y+10,m.z+10);controls.target.set(m.x,m.y,m.z);controls.update();}
+};
+window.addEventListener('resize',function(){W=innerWidth;H=innerHeight;camera.aspect=W/H;camera.updateProjectionMatrix();renderer.setSize(W,H);});
+
+// ─── LOOP ───
+function animate(){
+  requestAnimationFrame(animate);
+  tickT();
+  controls.update();
+  renderer.render(scene,camera);
+}
+setTimeout(function(){document.getElementById('loader').classList.add('done');setTimeout(function(){document.getElementById('tip').classList.add('fade');},5000);},800);
+animate();
+
+})();
+</script>
+</body>
+</html>
